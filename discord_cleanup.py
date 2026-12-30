@@ -23,13 +23,18 @@ Token:
 """
 
 import argparse
+import http.client
 import json
+import math
 import os
+import re
 import ssl
 import sys
+import tempfile
 import time
 import urllib.request
 import urllib.error
+from contextlib import closing
 
 API_BASE = "https://discord.com/api/v10"
 RATE_LIMIT_PAUSE = 1.0  # seconds between leave requests
@@ -38,24 +43,83 @@ REQUEST_FAILED = object()
 LEAVE_GUILD_DATA = {"lurking": False}
 NETWORK_RETRY_DELAY = 3
 NETWORK_RETRY_ATTEMPTS = 3
+REQUEST_TIMEOUT = 30
+RATE_LIMIT_RETRY_ATTEMPTS = 5
+MAX_RETRY_AFTER = 300.0
 
 
 def load_env_file(path=ENV_FILE):
     """Load simple KEY=VALUE pairs from a local .env file."""
-    if not os.path.exists(path):
+    try:
+        with open(path, encoding="utf-8") as env_file:
+            for raw_line in env_file:
+                line = raw_line.strip().removeprefix("export ").strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+
+                key, value = line.split("=", 1)
+                key = key.strip()
+                value = value.strip()
+                if len(value) >= 2 and value[0] in "'\"" and value[-1] == value[0]:
+                    value = value[1:-1]
+                if key and key not in os.environ:
+                    os.environ[key] = value
+    except FileNotFoundError:
         return
+    except (OSError, UnicodeError) as exc:
+        print(f"Warning: cannot read {path}: {exc}")
 
-    with open(path, encoding="utf-8") as env_file:
-        for raw_line in env_file:
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
 
-            key, value = line.split("=", 1)
-            key = key.strip()
-            value = value.strip().strip("'\"")
-            if key and key not in os.environ:
-                os.environ[key] = value
+def is_valid_snowflake(value):
+    return isinstance(value, str) and re.fullmatch(r"[1-9][0-9]*", value) is not None
+
+
+def load_whitelist(path):
+    """Validate every ID before using the whitelist to plan any leaves."""
+    try:
+        with open(path, encoding="utf-8") as source:
+            entries = json.load(source)
+        if not isinstance(entries, list):
+            raise ValueError("expected a JSON list of server IDs")
+
+        ids = set()
+        for index, entry in enumerate(entries):
+            if isinstance(entry, str):
+                entry = entry.strip()
+            elif type(entry) is int:
+                entry = str(entry)
+            if not is_valid_snowflake(entry):
+                raise ValueError(f"invalid server ID at index {index}")
+            ids.add(entry)
+        return ids
+    except (OSError, ValueError, RecursionError) as exc:
+        print(f"Error loading whitelist {path}: {exc}")
+        sys.exit(1)
+
+
+def save_whitelist(path, ids):
+    """Publish a complete default whitelist only if the path is still free."""
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=os.path.dirname(path) or ".", delete=False
+        ) as output:
+            temporary = output.name
+            json.dump(sorted(ids), output, indent=2)
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            return False
+        return True
+    except OSError as exc:
+        print(f"Error saving whitelist {path}: {exc}")
+        sys.exit(1)
+    finally:
+        if temporary:
+            try:
+                os.unlink(temporary)
+            except OSError as exc:
+                print(f"Warning: cannot remove {temporary}: {exc}")
 
 
 def configure_console_output():
@@ -71,6 +135,34 @@ def build_https_opener():
     context = ssl.create_default_context()
     context.load_default_certs()
     return urllib.request.build_opener(urllib.request.HTTPSHandler(context=context))
+
+
+def _read_error_body(err):
+    try:
+        body = err.read()
+    except (OSError, http.client.HTTPException):
+        return b""
+    return body if isinstance(body, (bytes, bytearray)) else b""
+
+
+def retry_delay(error):
+    """Prefer Discord's JSON delay, then a numeric Retry-After header."""
+    try:
+        payload = json.loads(_read_error_body(error))
+    except (ValueError, RecursionError):
+        payload = None
+    body_delay = payload.get("retry_after") if isinstance(payload, dict) else None
+    header = (error.headers or {}).get("Retry-After")
+    for value in (body_delay, header):
+        if isinstance(value, bool):
+            continue
+        try:
+            seconds = float(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(seconds) and seconds >= 0:
+            return min(seconds, MAX_RETRY_AFTER)
+    return 5.0
 
 
 def api_request(method, endpoint, token, data=None, attempt=1, opener=None):
@@ -90,39 +182,55 @@ def api_request(method, endpoint, token, data=None, attempt=1, opener=None):
     if data is not None:
         req.data = json.dumps(data).encode("utf-8")
 
-    request_opener = opener or build_https_opener()
+    request_opener = opener if opener is not None else build_https_opener()
 
-    try:
-        with request_opener.open(req) as resp:
-            if resp.status == 204:
-                return None
-            return json.loads(resp.read())
-    except urllib.error.HTTPError as e:
-        if e.code == 429:
-            retry_after = json.loads(e.read()).get("retry_after", 5)
-            print(f"  Rate limited, waiting {retry_after}s...")
-            time.sleep(retry_after)
-            return api_request(method, endpoint, token, data, attempt=attempt + 1, opener=request_opener)
-        elif e.code == 401:
-            print("Error: Invalid token. Please check your Discord token.")
-            sys.exit(1)
-        else:
-            body = e.read().decode()
-            print(f"Error {e.code}: {body}")
-            return REQUEST_FAILED
-    except urllib.error.URLError as e:
-        if attempt < NETWORK_RETRY_ATTEMPTS:
-            print(f"  Network error: {e.reason}. Retrying in {NETWORK_RETRY_DELAY}s...")
-            time.sleep(NETWORK_RETRY_DELAY)
-            return api_request(method, endpoint, token, data, attempt=attempt + 1)
-        print(f"Error: network request failed after {NETWORK_RETRY_ATTEMPTS} attempts: {e}")
-        return REQUEST_FAILED
+    options = {}
+    if isinstance(request_opener, urllib.request.OpenerDirector):
+        options["timeout"] = REQUEST_TIMEOUT
+
+    rate_limit_attempt = attempt
+    network_attempt = attempt
+    while True:
+        try:
+            try:
+                with request_opener.open(req, **options) as resp:
+                    if resp.status == 204:
+                        return None
+                    return json.loads(resp.read())
+            except urllib.error.HTTPError as exc:
+                with closing(exc):
+                    if exc.code == 401:
+                        print("Error: Invalid token. Please check your Discord token.")
+                        sys.exit(1)
+                    if exc.code != 429:
+                        body = _read_error_body(exc).decode(errors="replace")
+                        print(f"Error {exc.code}: {body}")
+                        return REQUEST_FAILED
+                    if rate_limit_attempt >= RATE_LIMIT_RETRY_ATTEMPTS:
+                        print(f"Error: rate limit (429) persisted after {rate_limit_attempt} attempts.")
+                        return REQUEST_FAILED
+                    delay = retry_delay(exc)
+                    rate_limit_attempt += 1
+                print(f"  Rate limited, waiting {delay}s...")
+            except (ValueError, RecursionError) as exc:
+                print(f"Error: invalid JSON response: {exc}")
+                return REQUEST_FAILED
+        except (OSError, http.client.HTTPException) as exc:
+            # URLError and TimeoutError both inherit from OSError.
+            if network_attempt >= NETWORK_RETRY_ATTEMPTS:
+                print(f"Error: network request failed after {network_attempt} attempts: {exc}")
+                return REQUEST_FAILED
+            network_attempt += 1
+            delay = NETWORK_RETRY_DELAY
+            print(f"  Network error: {getattr(exc, 'reason', exc)}. Retrying in {delay}s...")
+        time.sleep(delay)
 
 
 def get_guilds(token):
     """Fetch all guilds the user is in."""
-    guilds = []
+    guilds = {}
     after = None
+    seen = set()
 
     while True:
         endpoint = "/users/@me/guilds?limit=200"
@@ -130,15 +238,28 @@ def get_guilds(token):
             endpoint += f"&after={after}"
 
         batch = api_request("GET", endpoint, token)
-        if batch is REQUEST_FAILED or not batch:
-            break
+        if batch is REQUEST_FAILED:
+            return REQUEST_FAILED
+        if not isinstance(batch, list) or any(
+            not isinstance(g, dict) or not is_valid_snowflake(g.get("id"))
+            for g in batch
+        ):
+            print("Error: unexpected guild list response.")
+            return REQUEST_FAILED
 
-        guilds.extend(batch)
-        if len(batch) < 200:
+        if not batch:
             break
         after = batch[-1]["id"]
+        if after in seen:
+            print("Error: guild pagination repeated a cursor.")
+            return REQUEST_FAILED
+        seen.add(after)
+        for guild in batch:
+            guilds.setdefault(guild["id"], guild)
+        if len(batch) < 200:
+            break
 
-    return guilds
+    return list(guilds.values())
 
 
 def get_user_info(token):
@@ -149,9 +270,14 @@ def get_user_info(token):
     return user
 
 
+def guild_name(guild):
+    name = guild.get("name")
+    return name if isinstance(name, str) and name else "(unnamed)"
+
+
 def categorize_guild(guild):
     """Auto-categorize a guild based on name patterns."""
-    name = guild["name"].lower()
+    name = guild_name(guild).lower()
 
     categories = {
         "Airdrop/DeFi": ["airdrop", "defi", "swap", "bridge", "zk", "layer", "l2",
@@ -175,6 +301,8 @@ def categorize_guild(guild):
 def cmd_list(args, token):
     """List all servers."""
     guilds = get_guilds(token)
+    if guilds is REQUEST_FAILED:
+        sys.exit(1)
 
     if not guilds:
         print("No servers found.")
@@ -196,7 +324,7 @@ def cmd_list(args, token):
             print(f"\n[{cat}] ({len(servers)})")
             for g in servers:
                 owner = " 👑" if g.get("owner") else ""
-                print(f"  {g['id']}  {g['name']}{owner}")
+                print(f"  {g['id']}  {guild_name(g)}{owner}")
     else:
         print(f"\n{'='*60}")
         print(f" {len(guilds)} servers")
@@ -204,7 +332,7 @@ def cmd_list(args, token):
 
         for g in guilds:
             owner = " 👑" if g.get("owner") else ""
-            print(f"  {g['id']}  {g['name']}{owner}")
+            print(f"  {g['id']}  {guild_name(g)}{owner}")
 
     print(f"\n👑 = you own this server (cannot leave, only delete)")
     print(f"Total: {len(guilds)} servers\n")
@@ -213,9 +341,11 @@ def cmd_list(args, token):
 def cmd_cleanup(args, token):
     """Interactive cleanup flow."""
     guilds = get_guilds(token)
+    if guilds is REQUEST_FAILED:
+        sys.exit(1)
 
     if not guilds:
-        print("No servers found.")
+        print("Nothing to leave." if args.execute else "No servers found.")
         return
 
     # Show categorized list
@@ -233,15 +363,22 @@ def cmd_cleanup(args, token):
         print(f"\n[{cat}] ({len(servers)})")
         for g in servers:
             owner = " 👑" if g.get("owner") else ""
-            print(f"  {g['id']}  {g['name']}{owner}")
+            print(f"  {g['id']}  {guild_name(g)}{owner}")
 
     # Load or create whitelist
     whitelist_file = os.path.join(os.path.dirname(__file__) or ".", "whitelist.json")
-    whitelist = set()
+    whitelist_missing = False
 
-    if os.path.exists(whitelist_file):
-        with open(whitelist_file) as f:
-            whitelist = set(json.load(f))
+    try:
+        os.lstat(whitelist_file)
+    except FileNotFoundError:
+        whitelist_missing = True
+        whitelist = set()
+    except OSError as exc:
+        print(f"Error checking whitelist {whitelist_file}: {exc}")
+        sys.exit(1)
+    else:
+        whitelist = load_whitelist(whitelist_file)
         print(f"\nLoaded whitelist: {len(whitelist)} servers to keep")
 
     # Owned servers auto-whitelisted
@@ -258,7 +395,7 @@ def cmd_cleanup(args, token):
     if to_leave:
         print(f"\nServers to leave:")
         for g in to_leave:
-            print(f"  ❌ {g['name']}")
+            print(f"  ❌ {guild_name(g)}")
 
     if not args.execute:
         print(f"\n⚠️  DRY RUN — no servers were left.")
@@ -266,15 +403,20 @@ def cmd_cleanup(args, token):
         print(f"\nTo customize, edit {whitelist_file} (list of server IDs to keep)")
 
         # Save default whitelist if none exists
-        if not os.path.exists(whitelist_file):
-            with open(whitelist_file, "w") as f:
-                json.dump(list(owned), f, indent=2)
+        if whitelist_missing and save_whitelist(whitelist_file, owned):
             print(f"Created {whitelist_file} with {len(owned)} owned servers.")
             print(f"Add server IDs you want to keep, then re-run with --execute.")
         return
 
-    # Execute
-    confirm = input(f"\nLeave {len(to_leave)} servers? Type 'yes' to confirm: ")
+    if not to_leave:
+        print("Nothing to leave.")
+        return
+
+    try:
+        confirm = input(f"\nLeave {len(to_leave)} servers? Type 'yes' to confirm: ")
+    except (EOFError, KeyboardInterrupt):
+        print("Cancelled.")
+        return
     if confirm.strip().lower() != "yes":
         print("Cancelled.")
         return
@@ -283,7 +425,7 @@ def cmd_cleanup(args, token):
     failed = 0
 
     for g in to_leave:
-        print(f"  Leaving {g['name']}...", end=" ", flush=True)
+        print(f"  Leaving {guild_name(g)}...", end=" ", flush=True)
         result = api_request("DELETE", f"/users/@me/guilds/{g['id']}", token, data=LEAVE_GUILD_DATA)
         if result is None:  # 204 No Content = success
             print("✅")
@@ -298,6 +440,8 @@ def cmd_cleanup(args, token):
 
     print(f"\nDone: {success} left, {failed} failed")
     print(f"Remaining: {len(guilds) - success} servers")
+    if failed:
+        sys.exit(1)
 
 
 def cmd_leave(args, token):
@@ -307,27 +451,32 @@ def cmd_leave(args, token):
         sys.exit(1)
 
     # Verify servers exist
-    guilds = {g["id"]: g for g in get_guilds(token)}
+    guilds = get_guilds(token)
+    if guilds is REQUEST_FAILED:
+        sys.exit(1)
+    guilds = {g["id"]: g for g in guilds}
 
-    for sid in args.server_ids:
+    failed = False
+    for sid in dict.fromkeys(value.strip() for value in args.server_ids):
         if sid not in guilds:
             print(f"  ⚠️  {sid} — not in your server list, skipping")
             continue
 
         g = guilds[sid]
         if g.get("owner"):
-            print(f"  ⚠️  {g['name']} — you own this server, cannot leave")
+            print(f"  ⚠️  {guild_name(g)} — you own this server, cannot leave")
             continue
 
-        print(f"  Leaving {g['name']}...", end=" ", flush=True)
+        print(f"  Leaving {guild_name(g)}...", end=" ", flush=True)
         result = api_request("DELETE", f"/users/@me/guilds/{sid}", token, data=LEAVE_GUILD_DATA)
         if result is None:
             print("✅")
-        elif result is REQUEST_FAILED:
-            print("failed")
         else:
-            print(f"unexpected response: {result}")
+            failed = True
+            print("failed" if result is REQUEST_FAILED else f"unexpected response: {result}")
         time.sleep(RATE_LIMIT_PAUSE)
+    if failed:
+        sys.exit(1)
 
 
 def main():
@@ -374,7 +523,8 @@ def main():
 
     # Verify token
     user = get_user_info(token)
-    if not user:
+    if not isinstance(user, dict) or "username" not in user or "id" not in user:
+        print("Error: invalid user response.")
         sys.exit(1)
     print(f"Logged in as: {user['username']} ({user['id']})")
 
